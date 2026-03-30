@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Space Runner</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #e0e0e0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    font-family: monospace;
+  }
+  canvas {
+    border: 2px solid #999;
+    background: #f7f7f7;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="200"></canvas>
+<script>
+// ============================================================
+// CONFIG — 모든 튜닝 상수. 플레이테스트 시 여기만 수정.
+// ============================================================
+const CONFIG = {
+  CANVAS_WIDTH: 800,
+  CANVAS_HEIGHT: 200,
+  GROUND_Y: 160,
+
+  PLAYER_X: 50,
+  PLAYER_W: 40,
+  PLAYER_H: 44,
+  HITBOX_INSET: 4,
+
+  JUMP_VELOCITY: -12,
+  GRAVITY: 0.6,
+  JUMP_AIRTIME: 40,
+
+  OBS_W: 20,
+  OBS_H: 40,
+
+  INITIAL_SPEED: 4,
+  SPEED_INCREMENT: 0.005,
+  MAX_SPEED: 12,
+
+  SPAWN_BUFFER: 50,
+  SPAWN_RANDOM_RANGE: 200,
+  FIRST_SPAWN_DELAY: 60,
+
+  SCORE_DIVISOR: 6,
+  FLASH_DURATION: 12,
+
+  PARTICLE_COUNT: 10,
+  PARTICLE_SIZE: 4,
+  PARTICLE_SPEED: 4,
+
+  ANIM_INTERVAL: 8,
+  FRAME_INTERVAL: 16.667,
+
+  DASH_LINE: 15,
+  DASH_GAP: 10,
+};
+
+// ============================================================
+// GAME STATE
+// ============================================================
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const STATE = { IDLE: 0, RUNNING: 1, GAMEOVER: 2 };
+
+let state = STATE.IDLE;
+let gameSpeed = CONFIG.INITIAL_SPEED;
+let frameCount = 0;
+let score = 0;
+let hiScore = loadHiScore();
+let scoreFlashTimer = 0;
+
+let playerY = CONFIG.GROUND_Y;
+let velocityY = 0;
+let grounded = true;
+let animFrame = 0;
+let animTimer = 0;
+
+let obstacles = [];
+let particles = [];
+let groundOffset = 0;
+
+let spaceReleased = true;
+let debugMode = false;
+let lastTimestamp = 0;
+
+// ============================================================
+// LOCAL STORAGE (try/catch for private browsing)
+// ============================================================
+function loadHiScore() {
+  try {
+    return parseInt(localStorage.getItem('spacerunner_hi') || '0', 10);
+  } catch { return 0; }
+}
+
+function saveHiScore(s) {
+  try {
+    localStorage.setItem('spacerunner_hi', String(s));
+  } catch { /* silent fallback */ }
+}
+
+// ============================================================
+// INPUT
+// ============================================================
+document.addEventListener('keydown', (e) => {
+  if (e.code === 'Space' || e.key === ' ') {
+    e.preventDefault();
+    handleSpace();
+  }
+  if (e.code === 'KeyD') {
+    debugMode = !debugMode;
+  }
+});
+
+document.addEventListener('keyup', (e) => {
+  if (e.code === 'Space' || e.key === ' ') {
+    spaceReleased = true;
+  }
+});
+
+function handleSpace() {
+  if (state === STATE.IDLE) {
+    startGame();
+    spaceReleased = false;
+    return;
+  }
+  if (state === STATE.RUNNING && grounded && spaceReleased) {
+    velocityY = CONFIG.JUMP_VELOCITY;
+    grounded = false;
+    spaceReleased = false;
+    return;
+  }
+  if (state === STATE.GAMEOVER && spaceReleased) {
+    startGame();
+    spaceReleased = false;
+  }
+}
+
+// ============================================================
+// GAME LIFECYCLE
+// ============================================================
+function startGame() {
+  state = STATE.RUNNING;
+  gameSpeed = CONFIG.INITIAL_SPEED;
+  frameCount = 0;
+  score = 0;
+  scoreFlashTimer = 0;
+  playerY = CONFIG.GROUND_Y;
+  velocityY = 0;
+  grounded = true;
+  animFrame = 0;
+  animTimer = 0;
+  obstacles = [];
+  particles = [];
+  groundOffset = 0;
+}
+
+function die() {
+  state = STATE.GAMEOVER;
+  if (score > hiScore) {
+    hiScore = score;
+    saveHiScore(hiScore);
+  }
+  spawnParticles();
+}
+
+// ============================================================
+// UPDATE
+// ============================================================
+function update() {
+  if (state !== STATE.RUNNING) return;
+
+  frameCount++;
+
+  // Speed curve
+  if (gameSpeed < CONFIG.MAX_SPEED) {
+    gameSpeed += CONFIG.SPEED_INCREMENT;
+    if (gameSpeed > CONFIG.MAX_SPEED) gameSpeed = CONFIG.MAX_SPEED;
+  }
+
+  // Score
+  score = Math.floor(frameCount / CONFIG.SCORE_DIVISOR);
+  const prev = Math.floor((frameCount - 1) / CONFIG.SCORE_DIVISOR);
+  if (score > 0 && score % 100 === 0 && prev % 100 !== 0) {
+    scoreFlashTimer = CONFIG.FLASH_DURATION;
+  }
+  if (scoreFlashTimer > 0) scoreFlashTimer--;
+
+  // Player physics
+  if (!grounded) {
+    velocityY += CONFIG.GRAVITY;
+    playerY += velocityY;
+    if (playerY >= CONFIG.GROUND_Y) {
+      playerY = CONFIG.GROUND_Y;
+      velocityY = 0;
+      grounded = true;
+    }
+  }
+
+  // Running animation
+  if (grounded) {
+    animTimer++;
+    if (animTimer >= CONFIG.ANIM_INTERVAL) {
+      animTimer = 0;
+      animFrame = 1 - animFrame;
+    }
+  }
+
+  // Ground scroll
+  groundOffset = (groundOffset + gameSpeed) % (CONFIG.DASH_LINE + CONFIG.DASH_GAP);
+
+  // Obstacle spawning
+  if (frameCount > CONFIG.FIRST_SPAWN_DELAY) {
+    const minDist = Math.max(
+      CONFIG.JUMP_AIRTIME * gameSpeed + CONFIG.SPAWN_BUFFER,
+      200
+    );
+    const spawnDist = minDist + Math.random() * CONFIG.SPAWN_RANDOM_RANGE;
+
+    if (obstacles.length === 0) {
+      obstacles.push({ x: CONFIG.CANVAS_WIDTH });
+    } else {
+      const last = obstacles[obstacles.length - 1];
+      if (last.x <= CONFIG.CANVAS_WIDTH - spawnDist) {
+        obstacles.push({ x: CONFIG.CANVAS_WIDTH });
+      }
+    }
+  }
+
+  // Obstacle movement + cleanup
+  for (let i = obstacles.length - 1; i >= 0; i--) {
+    obstacles[i].x -= gameSpeed;
+    if (obstacles[i].x < -CONFIG.OBS_W) {
+      obstacles.splice(i, 1);
+    }
+  }
+
+  // Collision (AABB with inset hitbox)
+  const inset = CONFIG.HITBOX_INSET;
+  const px = CONFIG.PLAYER_X + inset;
+  const py = playerY - CONFIG.PLAYER_H + inset;
+  const pw = CONFIG.PLAYER_W - inset * 2;
+  const ph = CONFIG.PLAYER_H - inset * 2;
+
+  for (const obs of obstacles) {
+    const ox = obs.x;
+    const oy = CONFIG.GROUND_Y - CONFIG.OBS_H;
+    const ow = CONFIG.OBS_W;
+    const oh = CONFIG.OBS_H;
+
+    if (px < ox + ow && px + pw > ox && py < oy + oh && py + ph > oy) {
+      die();
+      return;
+    }
+  }
+
+  // Particle update
+  updateParticles();
+}
+
+// ============================================================
+// PARTICLES
+// ============================================================
+function spawnParticles() {
+  const cx = CONFIG.PLAYER_X + CONFIG.PLAYER_W / 2;
+  const cy = playerY - CONFIG.PLAYER_H / 2;
+  for (let i = 0; i < CONFIG.PARTICLE_COUNT; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = Math.random() * CONFIG.PARTICLE_SPEED + 1;
+    particles.push({
+      x: cx, y: cy,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 2,
+      life: 30 + Math.random() * 20,
+    });
+  }
+}
+
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.15;
+    p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ============================================================
+// RENDER
+// ============================================================
+function render() {
+  ctx.clearRect(0, 0, CONFIG.CANVAS_WIDTH, CONFIG.CANVAS_HEIGHT);
+
+  if (state === STATE.IDLE) {
+    renderIdleScreen();
+    return;
+  }
+
+  // Ground dashed line
+  renderGround();
+
+  // Player
+  renderPlayer();
+
+  // Obstacles
+  ctx.fillStyle = '#535353';
+  for (const obs of obstacles) {
+    ctx.fillRect(obs.x, CONFIG.GROUND_Y - CONFIG.OBS_H, CONFIG.OBS_W, CONFIG.OBS_H);
+  }
+
+  // Particles
+  ctx.fillStyle = '#333';
+  for (const p of particles) {
+    const alpha = Math.max(0, p.life / 50);
+    ctx.globalAlpha = alpha;
+    ctx.fillRect(p.x - 2, p.y - 2, CONFIG.PARTICLE_SIZE, CONFIG.PARTICLE_SIZE);
+  }
+  ctx.globalAlpha = 1;
+
+  // Score
+  renderScore();
+
+  // Game over overlay
+  if (state === STATE.GAMEOVER) {
+    renderGameOver();
+    // Keep updating particles after death
+    updateParticles();
+  }
+
+  // Debug overlay
+  if (debugMode) {
+    renderDebug();
+  }
+}
+
+function renderIdleScreen() {
+  // Draw player standing
+  ctx.fillStyle = '#333';
+  const px = CONFIG.PLAYER_X;
+  const py = CONFIG.GROUND_Y - CONFIG.PLAYER_H;
+  roundRect(px, py, CONFIG.PLAYER_W, 30, 4);
+
+  // Legs (standing pose)
+  ctx.fillRect(px + 8, py + 30, 10, 14);
+  ctx.fillRect(px + 22, py + 30, 10, 14);
+
+  // Ground line
+  ctx.strokeStyle = '#535353';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([CONFIG.DASH_LINE, CONFIG.DASH_GAP]);
+  ctx.beginPath();
+  ctx.moveTo(0, CONFIG.GROUND_Y);
+  ctx.lineTo(CONFIG.CANVAS_WIDTH, CONFIG.GROUND_Y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Title
+  ctx.fillStyle = '#333';
+  ctx.font = '24px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('SPACE RUNNER', CONFIG.CANVAS_WIDTH / 2, 70);
+
+  ctx.font = '14px monospace';
+  ctx.fillStyle = '#666';
+  ctx.fillText('Press SPACE to start', CONFIG.CANVAS_WIDTH / 2, 100);
+  ctx.textAlign = 'left';
+
+  // Hi score
+  if (hiScore > 0) {
+    ctx.font = '12px monospace';
+    ctx.fillStyle = '#999';
+    ctx.textAlign = 'right';
+    ctx.fillText('HI ' + String(hiScore).padStart(5, '0'), CONFIG.CANVAS_WIDTH - 10, 20);
+    ctx.textAlign = 'left';
+  }
+}
+
+function renderGround() {
+  ctx.strokeStyle = '#535353';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([CONFIG.DASH_LINE, CONFIG.DASH_GAP]);
+  ctx.lineDashOffset = -groundOffset;
+  ctx.beginPath();
+  ctx.moveTo(0, CONFIG.GROUND_Y);
+  ctx.lineTo(CONFIG.CANVAS_WIDTH, CONFIG.GROUND_Y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.lineDashOffset = 0;
+}
+
+function renderPlayer() {
+  ctx.fillStyle = '#333';
+  const px = CONFIG.PLAYER_X;
+  const py = playerY - CONFIG.PLAYER_H;
+  const bodyH = 30;
+
+  // Body (rounded rect)
+  roundRect(px, py, CONFIG.PLAYER_W, bodyH, 4);
+
+  // Legs
+  if (!grounded) {
+    // Jumping pose — legs tucked
+    ctx.fillRect(px + 10, py + bodyH, 20, 8);
+  } else if (animFrame === 0) {
+    // Run frame 1 — left forward, right back
+    ctx.fillRect(px + 4, py + bodyH, 10, 14);
+    ctx.fillRect(px + 26, py + bodyH, 10, 10);
+  } else {
+    // Run frame 2 — right forward, left back
+    ctx.fillRect(px + 4, py + bodyH, 10, 10);
+    ctx.fillRect(px + 26, py + bodyH, 10, 14);
+  }
+
+  // Eye
+  ctx.fillStyle = '#f7f7f7';
+  ctx.fillRect(px + 26, py + 8, 8, 6);
+  ctx.fillStyle = '#333';
+  ctx.fillRect(px + 30, py + 10, 4, 4);
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.fill();
+}
+
+function renderScore() {
+  const scoreStr = String(score).padStart(5, '0');
+  const hiStr = 'HI ' + String(hiScore).padStart(5, '0');
+
+  ctx.font = '16px monospace';
+  ctx.textAlign = 'right';
+
+  // Hi score
+  ctx.fillStyle = '#999';
+  ctx.fillText(hiStr, CONFIG.CANVAS_WIDTH - 80, 25);
+
+  // Current score (flash effect)
+  if (scoreFlashTimer > 0 && scoreFlashTimer % 4 < 2) {
+    ctx.fillStyle = '#f7f7f7';
+  } else {
+    ctx.fillStyle = '#333';
+  }
+  ctx.fillText(scoreStr, CONFIG.CANVAS_WIDTH - 10, 25);
+
+  ctx.textAlign = 'left';
+}
+
+function renderGameOver() {
+  ctx.fillStyle = '#333';
+  ctx.font = '24px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText('GAME OVER', CONFIG.CANVAS_WIDTH / 2, 80);
+
+  ctx.font = '14px monospace';
+  ctx.fillStyle = '#666';
+  ctx.fillText('Press SPACE to restart', CONFIG.CANVAS_WIDTH / 2, 110);
+  ctx.textAlign = 'left';
+}
+
+function renderDebug() {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(4, CONFIG.CANVAS_HEIGHT - 44, 200, 40);
+  ctx.fillStyle = '#0f0';
+  ctx.font = '11px monospace';
+  ctx.fillText('SPD: ' + gameSpeed.toFixed(3) + '  FRM: ' + frameCount, 10, CONFIG.CANVAS_HEIGHT - 28);
+  ctx.fillText('SCR: ' + score + '  OBS: ' + obstacles.length, 10, CONFIG.CANVAS_HEIGHT - 12);
+}
+
+// ============================================================
+// GAME LOOP (60fps throttled)
+// ============================================================
+function gameLoop(timestamp) {
+  requestAnimationFrame(gameLoop);
+
+  if (!lastTimestamp) {
+    lastTimestamp = timestamp;
+    return;
+  }
+
+  const delta = timestamp - lastTimestamp;
+  if (delta < CONFIG.FRAME_INTERVAL) return;
+
+  lastTimestamp = timestamp - (delta % CONFIG.FRAME_INTERVAL);
+
+  update();
+  render();
+}
+
+// Start the loop
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
